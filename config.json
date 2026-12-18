@@ -12,5 +12,7 @@
   "cache_file": "rzd_cache.json",
   "no_cache_write": false,
   "prompt": null,
-  "thinking": false
+  "thinking": false,
+  "city_aggregation_enabled": true,
+  "city_aggregation_list": ["Москва", "Новосибирск", "Челябинск", "Хабаровск", "Пермь", "Краснодар", "Самара", "Екатеринбург", "Курск"]
 }
