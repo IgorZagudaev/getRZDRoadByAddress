@@ -78,6 +78,52 @@ def address_key(address: str) -> str:
     return hashlib.sha1(normalize_address(address).encode("utf-8")).hexdigest()
 
 
+# Города, по которым можно агрегировать запросы: если в адресе встречается
+# название города, в LLM отправляется только "г.<Город>", и кеш ищется/пишется
+# по этому же значению (результат одинаков для всех адресов внутри города).
+DEFAULT_CITY_AGGREGATION = [
+    "Москва",
+    "Новосибирск",
+    "Челябинск",
+    "Хабаровск",
+    "Пермь",
+    "Краснодар",
+    "Самара",
+    "Екатеринбург",
+    "Курск",
+]
+
+
+def build_city_matcher(cities: list):
+    """
+    Компилирует список городов в регулярку для поиска слова в адресе
+    (без учёта регистра; совпадение должно быть целым словом, чтобы,
+    например, "Московская" не считалась за "Москва").
+    Возвращает скомпилированное re.Pattern или None, если список пуст.
+    """
+    if not cities:
+        return None
+    escaped = sorted((re.escape(str(c).strip()) for c in cities if str(c).strip()),
+                     key=len, reverse=True)
+    if not escaped:
+        return None
+    pattern = r"(?<![А-Яа-яЁёA-Za-z0-9])(?:%s)(?![А-Яа-яЁёA-Za-z0-9])" % "|".join(escaped)
+    return re.compile(pattern, re.IGNORECASE | re.UNICODE)
+
+
+def aggregate_address(address: str, city_pattern) -> str:
+    """
+    Если включена агрегация по городам и в адресе найдено название города —
+    возвращаем "г.<Город>" (иначе — исходный адрес без изменений).
+    """
+    if city_pattern is None or not isinstance(address, str):
+        return address
+    m = city_pattern.search(address)
+    if m:
+        return f"г.{m.group(0)}"
+    return address
+
+
 def load_cache(cache_path: Path) -> dict:
     """Загрузка кеша из JSON файла."""
     if cache_path.exists():
@@ -267,9 +313,9 @@ def query_llm_with_retry(client: BaseLLMClient, prompt: str, retries: int,
 
 def process(objects: list, client: BaseLLMClient, cache: dict, cache_path: Path,
             prompt_template: str, delay: float, retries: int, retry_delay: float,
-            no_cache_write: bool) -> tuple:
+            no_cache_write: bool, city_pattern=None) -> tuple:
     results = []
-    stats = {"cache_hits": 0, "llm_queries": 0, "errors": 0}
+    stats = {"cache_hits": 0, "llm_queries": 0, "errors": 0, "aggregated": 0}
 
     total = len(objects)
     for idx, obj in enumerate(objects, start=1):
@@ -281,22 +327,30 @@ def process(objects: list, client: BaseLLMClient, cache: dict, cache_path: Path,
             results.append(out_obj)
             continue
 
-        key = address_key(address)
+        # Агрегация по городам: если включена и город найден — запрашиваем и
+        # кешируем по "г.<Город>", в LLM уходит тоже сокращённый адрес.
+        query_address = aggregate_address(address, city_pattern)
+        if query_address != address:
+            stats["aggregated"] += 1
+
+        key = address_key(query_address)
         if key in cache:
             out_obj["ДорогаРЖД"] = cache[key]["result"]
             stats["cache_hits"] += 1
-            print(f"[{idx}/{total}] (кеш) {address} -> {out_obj['ДорогаРЖД']}")
+            tag = f" (агрегация -> {query_address})" if query_address != address else ""
+            print(f"[{idx}/{total}] (кеш) {address}{tag} -> {out_obj['ДорогаРЖД']}")
             results.append(out_obj)
             continue
 
-        prompt = prompt_template.format(address=address)
-        print(f"[{idx}/{total}] Запрос к LLM: {address}")
+        prompt = prompt_template.format(address=query_address)
+        tag = f" (агрегация -> {query_address})" if query_address != address else ""
+        print(f"[{idx}/{total}] Запрос к LLM: {query_address}{tag}")
         try:
             answer = query_llm_with_retry(client, prompt, retries, retry_delay)
             stats["llm_queries"] += 1
             out_obj["ДорогаРЖД"] = answer
             if not no_cache_write:
-                cache[key] = {"address": address, "result": answer,
+                cache[key] = {"address": query_address, "result": answer,
                               "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
                 save_cache(cache_path, cache)
         except Exception as e:
@@ -328,6 +382,8 @@ DEFAULT_CONFIG = {
     "no_cache_write": False,          # не сохранять новые ответы в кеш
     "prompt": None,                   # свой шаблон промпта (плейсхолдер {address})
     "thinking": None,                 # ollama: false — отключить рассуждения, true — включить, null — не управлять
+    "city_aggregation_enabled": False,          # сокращать адреса-миллионники до "г.<Город>" (экономия запросов)
+    "city_aggregation_list": DEFAULT_CITY_AGGREGATION,  # список городов для сокращения
 }
 
 
@@ -369,16 +425,26 @@ def load_config(args) -> dict:
     # Приоритет аргументов командной строки над конфигом
     cli_overrides = ["input_dir", "output", "provider", "model", "api_base", "api_key",
                      "delay", "request_timeout", "retries", "retry_delay",
-                     "cache_file", "prompt", "thinking"]
+                     "cache_file", "prompt", "thinking",
+                     "city_aggregation_list"]
     for key in cli_overrides:
         val = getattr(args, key, None)
         if val is not None:
             cfg[key] = val
     if args.no_cache_write:
         cfg["no_cache_write"] = True
+    # Флаги агрегации по городам переопределяют конфиг
+    if getattr(args, "city_aggregation", None):
+        cfg["city_aggregation_enabled"] = True
+    elif getattr(args, "no_city_aggregation", None):
+        cfg["city_aggregation_enabled"] = False
 
     if cfg["prompt"] is None or str(cfg["prompt"]).strip() == "":
         cfg["prompt"] = DEFAULT_PROMPT_TEMPLATE
+
+    if not isinstance(cfg.get("city_aggregation_list"), list):
+        print("[ERROR] city_aggregation_list в конфиге должен быть списком строк")
+        sys.exit(1)
 
     return cfg
 
@@ -426,6 +492,13 @@ def main():
                                 help="Ollama: включить рассуждения (think=true)")
     thinking_group.add_argument("--no-thinking", action="store_true", default=None,
                                 help="Ollama: отключить рассуждения (think=false)")
+    city_group = parser.add_mutually_exclusive_group()
+    city_group.add_argument("--city-aggregation", action="store_true", default=None,
+                            help="Включить сокращение адресов до 'г.<Город>' по списку городов из конфига")
+    city_group.add_argument("--no-city-aggregation", action="store_true", default=None,
+                            help="Выключить сокращение адресов по городам (переопределяет конфиг)")
+    parser.add_argument("--city-aggregation-list", nargs="+", default=None,
+                        help="Список городов для сокращения (переопределяет конфиг)")
 
     args = parser.parse_args()
 
@@ -470,6 +543,15 @@ def main():
     cache = load_cache(cache_path)
     print(f"[INFO] Записей в кеше: {len(cache)}")
 
+    # Агрегация адресов по городам (сокращение до "г.<Город>")
+    city_pattern = None
+    if cfg.get("city_aggregation_enabled"):
+        city_pattern = build_city_matcher(cfg.get("city_aggregation_list") or [])
+        if city_pattern is None:
+            print("[WARN] city_aggregation_enabled=true, но список городов пуст — агрегация выключена")
+        else:
+            print(f"[INFO] Агрегация по городам включена: {cfg['city_aggregation_list']}")
+
     client = build_client(cfg)
     thinking_desc = {None: "не управляем", True: "включены", False: "отключены"}\
         .get(cfg.get("thinking"), str(cfg.get("thinking")))
@@ -487,6 +569,7 @@ def main():
         retries=int(cfg["retries"]),
         retry_delay=float(cfg["retry_delay"]),
         no_cache_write=bool(cfg["no_cache_write"]),
+        city_pattern=city_pattern,
     )
 
     output_path = Path(cfg["output"])
@@ -496,6 +579,7 @@ def main():
 
     print("\n[SUMMARY]")
     print(f"  Объектов обработано : {len(results)}")
+    print(f"  Агрегировано городов: {stats['aggregated']}")
     print(f"  Попаданий в кеш     : {stats['cache_hits']}")
     print(f"  Запросов к LLM      : {stats['llm_queries']}")
     print(f"  Ошибок              : {stats['errors']}")
