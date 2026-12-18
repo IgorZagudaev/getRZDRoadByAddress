@@ -153,10 +153,12 @@ class OllamaClient(BaseLLMClient):
     """Клиент локального Ollama (API /api/generate)."""
 
     def __init__(self, model: str, api_base: str = "http://localhost:11434",
-                 timeout: int = 120):
+                 timeout: int = 120, thinking=None):
         self.model = model
         self.api_base = api_base.rstrip("/")
         self.timeout = timeout
+        # thinking: None (не управлять), True (включить), False (отключить рассуждения)
+        self.thinking = thinking
 
     def ask(self, prompt: str) -> str:
         url = f"{self.api_base}/api/generate"
@@ -166,6 +168,10 @@ class OllamaClient(BaseLLMClient):
             "stream": False,
             "options": {"temperature": 0.1},
         }
+        if self.thinking is not None:
+            # Отключение/включение рассуждений (thinking) поддерживается
+            # в новых версиях Ollama (top-level поле "think").
+            payload["think"] = bool(self.thinking)
         resp = requests.post(url, json=payload, timeout=self.timeout)
         resp.raise_for_status()
         data = resp.json()
@@ -214,7 +220,8 @@ def build_client(cfg: dict) -> BaseLLMClient:
     provider = cfg["provider"]
     if provider == "ollama":
         return OllamaClient(model=cfg["model"], api_base=cfg["api_base"],
-                            timeout=int(cfg["request_timeout"]))
+                            timeout=int(cfg["request_timeout"]),
+                            thinking=cfg.get("thinking"))
     elif provider == "cloudru":
         api_key = cfg.get("api_key") or os.environ.get("CLOUD_RU_API_KEY") or os.environ.get("SBERBOX_API_KEY")
         if not api_key:
@@ -320,6 +327,7 @@ DEFAULT_CONFIG = {
     "cache_file": "rzd_cache.json",   # файл кеша ответов LLM
     "no_cache_write": False,          # не сохранять новые ответы в кеш
     "prompt": None,                   # свой шаблон промпта (плейсхолдер {address})
+    "thinking": None,                 # ollama: false — отключить рассуждения, true — включить, null — не управлять
 }
 
 
@@ -361,7 +369,7 @@ def load_config(args) -> dict:
     # Приоритет аргументов командной строки над конфигом
     cli_overrides = ["input_dir", "output", "provider", "model", "api_base", "api_key",
                      "delay", "request_timeout", "retries", "retry_delay",
-                     "cache_file", "prompt"]
+                     "cache_file", "prompt", "thinking"]
     for key in cli_overrides:
         val = getattr(args, key, None)
         if val is not None:
@@ -413,10 +421,21 @@ def main():
                         help="Не сохранять новые ответы в кеш")
     parser.add_argument("--prompt", default=None,
                         help="Шаблон промпта, плейсхолдер {address}")
+    thinking_group = parser.add_mutually_exclusive_group()
+    thinking_group.add_argument("--thinking", action="store_true", default=None,
+                                help="Ollama: включить рассуждения (think=true)")
+    thinking_group.add_argument("--no-thinking", action="store_true", default=None,
+                                help="Ollama: отключить рассуждения (think=false)")
 
     args = parser.parse_args()
 
     cfg = load_config(args)
+
+    # Флаги --thinking/--no-thinking переопределяют конфиг
+    if args.no_thinking:
+        cfg["thinking"] = False
+    elif args.thinking:
+        cfg["thinking"] = True
 
     if not cfg["input_dir"]:
         print("[ERROR] Не задан input_dir: укажите его в конфиге или через --input-dir")
@@ -452,9 +471,11 @@ def main():
     print(f"[INFO] Записей в кеше: {len(cache)}")
 
     client = build_client(cfg)
+    thinking_desc = {None: "не управляем", True: "включены", False: "отключены"}\
+        .get(cfg.get("thinking"), str(cfg.get("thinking")))
     print(f"[INFO] Провайдер: {cfg['provider']}, модель: {cfg['model']}, "
           f"endpoint: {cfg['api_base']}, пауза между запросами: {cfg['delay']} c, "
-          f"таймаут запроса: {cfg['request_timeout']} c")
+          f"таймаут запроса: {cfg['request_timeout']} c, рассуждения (ollama): {thinking_desc}")
 
     results, stats = process(
         objects=objects,

@@ -11,5 +11,6 @@
   "retry_delay": 5.0,
   "cache_file": "rzd_cache.json",
   "no_cache_write": false,
-  "prompt": null
+  "prompt": null,
+  "thinking": false
 }

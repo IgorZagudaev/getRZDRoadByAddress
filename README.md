@@ -16,3 +16,4 @@
 - retries, retry_delay — ретраи и пауза между ними
 - cache_file, no_cache_write — кеширование ответов
 - prompt — свой шаблон промпта ({address})
+- thinking — рассуждения (reasoning) для Ollama: false — отключить, true — включить, null — не управлять (в запрос добавляется поле "think"; требуется Ollama >= 0.4x и thinking-модель). Переопределяется флагами --thinking / --no-thinking
