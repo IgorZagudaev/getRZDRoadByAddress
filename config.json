@@ -1,0 +1,16 @@
+{
+  "input_dir": "./data",
+  "output": "result_rzd.json",
+  "provider": "ollama",
+  "model": null,
+  "api_base": null,
+  "api_key": null,
+  "delay": 1.0,
+  "request_timeout": 120,
+  "retries": 3,
+  "retry_delay": 5.0,
+  "cache_file": "rzd_cache.json",
+  "no_cache_write": false,
+  "prompt": null,
+  "thinking": false
+}
